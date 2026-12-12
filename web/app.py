@@ -40,7 +40,22 @@ def _ensure_dirs():
 
 def console_pid():
     with _proc_lock:
-        return _proc.pid if _proc and _proc.poll() is None else None
+        if _proc and _proc.poll() is None:
+            return _proc.pid
+    # 兜底：控台不是本 Web 进程拉起的（外部启动 / Web 重启过）时，
+    # 用 console_state.json 里的 pid + /proc 存活判断。
+    cs = _read_json(os.path.join(DATA_DIR, "console_state.json"))
+    if cs and isinstance(cs.get("pid"), int) and _pid_alive(cs["pid"]):
+        return cs["pid"]
+    return None
+
+
+def console_mode():
+    with _proc_lock:
+        if _mode:
+            return _mode
+    cs = _read_json(os.path.join(DATA_DIR, "console_state.json"))
+    return (cs or {}).get("mode") if cs else None
 
 
 def start_console(mode):
@@ -170,18 +185,208 @@ def _pid_alive(pid):
         return True
 
 
+def _signal_name(sig):
+    try:
+        return signal.Signals(int(sig)).name
+    except (ValueError, AttributeError, TypeError):
+        return f"SIG{sig}"
+
+
+def _read_order_records():
+    """读取控台持久化的派单工单账本 orders/order-*.json（按序号升序）。"""
+    odir = os.path.join(DATA_DIR, "orders")
+    records = []
+    if os.path.isdir(odir):
+        for name in sorted(os.listdir(odir)):
+            if name.startswith("order-") and name.endswith(".json"):
+                rj = _read_json(os.path.join(odir, name))
+                if rj:
+                    records.append(rj)
+    records.sort(key=lambda r: r.get("order_seq") or 0)
+    return records
+
+
+def _read_worker_state_files():
+    """槽位 -> worker 自身状态文件（每槽一个，始终是该槽最新子进程写的）。"""
+    out = {}
+    if not os.path.isdir(DATA_DIR):
+        return out
+    for name in os.listdir(DATA_DIR):
+        if name.startswith("slot") and name.endswith("_state.json"):
+            try:
+                slot = int(name[len("slot"):-len("_state.json")])
+            except ValueError:
+                continue
+            st = _read_json(os.path.join(DATA_DIR, name))
+            if st:
+                out[slot] = st
+    return out
+
+
+def _reconcile_card(slot, order, w, cs, console_running=False):
+    """
+    把“工单账本（控台收尸/落盘）+ worker 状态文件（最后实测温度）+
+    console_state 槽位记录（waitpid 信号）+ /proc 存活”四方证据对账成
+    一张槽位卡。所有退出结论都绑定 order_seq / worker_pid 代次：
+    旧工单的回报永远不会写到该槽当前卡片上。
+    """
+    order = order or {}
+    w = w or {}
+    cs = cs or {}
+
+    pid = -1
+    if isinstance(order.get("worker_pid"), int) and order["worker_pid"] > 0:
+        pid = order["worker_pid"]
+    elif isinstance(w.get("pid"), int) and w["pid"] > 0:
+        pid = w["pid"]
+    elif isinstance(cs.get("worker_pid"), int) and cs["worker_pid"] > 0:
+        pid = cs["worker_pid"]
+
+    proc_alive = _pid_alive(pid) if pid > 0 else False
+    w_same = isinstance(w.get("pid"), int) and w["pid"] == pid and pid > 0
+    o_status = order.get("status")
+    card = {"slot": slot, "order_seq": order.get("order_seq"),
+            "order_id": order.get("order_id"), "pid": pid if pid > 0 else None,
+            "worker_pid": pid if pid > 0 else None}
+
+    # ---- 温度 / 相位 / 曲线：优先同代 worker 文件（最后实测），否则用工单冻结值 ----
+    if w_same:
+        card["temp"] = w.get("temp") if isinstance(w.get("temp"), int) else order.get("last_temp", 25)
+        card["phase"] = w.get("phase") or order.get("phase")
+        card["segments"] = w.get("segments") or order.get("segments") or []
+        card["targets"] = w.get("targets") or order.get("targets") or []
+        card["ppid"] = w.get("ppid")
+    else:
+        card["temp"] = order.get("last_temp") if isinstance(order.get("last_temp"), int) else w.get("temp")
+        card["phase"] = order.get("phase") or w.get("phase")
+        card["segments"] = order.get("segments") or w.get("segments") or []
+        card["targets"] = order.get("targets") or w.get("targets") or []
+        card["ppid"] = w.get("ppid")
+    card["last_temp"] = card["temp"]
+
+    report_path = None
+    if w_same and w.get("report"):
+        report_path = w["report"]
+    elif order.get("report_path"):
+        report_path = order["report_path"]
+    card["report"] = report_path
+    card["report_name"] = os.path.basename(report_path) if report_path else order.get("report_name")
+    # 透传 worker 状态文件里的其余字段，保持与旧版快照卡片的字段兼容
+    for k in ("init_temp", "comm", "updated_at_ms"):
+        if w.get(k) is not None:
+            card[k] = w[k]
+
+    # ---- 收集“退出原因”证据（按权威度：worker 自报 ESTOP > 控台 waitpid > 工单） ----
+    sig = None
+    if w_same and w.get("alive") is False and isinstance(w.get("term_sig"), int) and w["term_sig"] > 0:
+        sig = w["term_sig"]
+    if sig is None and cs.get("worker_pid") == pid and cs.get("alive") is False:
+        cs_sig = cs.get("term_sig")
+        if isinstance(cs_sig, int) and cs_sig > 0:
+            sig = cs_sig
+    if sig is None and o_status == "exited_signal":
+        o_sig = order.get("term_sig")
+        if isinstance(o_sig, int) and o_sig > 0:
+            sig = o_sig
+
+    completed = (o_status == "completed"
+                 or (w_same and w.get("phase") == "DONE" and bool(w.get("report")))
+                 or (order.get("inspection") == "complete" and bool(card["report_name"])))
+
+    term_name = _signal_name(sig) if sig else (order.get("term_sig_name") or None)
+    code = None
+    if w_same and isinstance(w.get("exit_code"), int) and w["exit_code"] > 0:
+        code = w["exit_code"]
+    elif cs.get("worker_pid") == pid and isinstance(cs.get("exit_code"), int) and cs["exit_code"] >= 0:
+        code = cs["exit_code"]
+    elif isinstance(order.get("exit_code"), int) and order["exit_code"] >= 0:
+        code = order["exit_code"]
+
+    if completed:
+        status, alive, inspection = "completed", False, "complete"
+        reason = "全部段位跑完，已出具合格单"
+        sig = sig if sig else None
+    elif sig:
+        status, alive, inspection = "exited_signal", False, "incomplete"
+        reason = f"因 {term_name} 退出（信号 {sig}）"
+    elif code is not None and code > 0:
+        if code > 128:
+            sig2 = code - 128
+            term_name = _signal_name(sig2)
+            status, alive, inspection = "exited_signal", False, "incomplete"
+            sig = sig2
+            reason = f"因 {term_name} 退出（信号 {sig2}）"
+        else:
+            status, alive, inspection = "exited_code", False, "incomplete"
+            reason = f"子进程退出（exit={code}）"
+    elif o_status == "exited_unknown" and not proc_alive:
+        status, alive, inspection = "exited_unknown", False, "incomplete"
+        reason = order.get("exit_reason") or "已退出，原因未知"
+    elif not proc_alive:
+        # 控台先退出、子进程随后消失，waitpid 与 worker 状态文件都没留下原因
+        status, alive, inspection = "exited_unknown", False, "incomplete"
+        reason = "已退出，原因未知"
+    else:
+        status, alive, inspection = "running", True, "incomplete"
+        reason = "进程存活"
+
+    labels = {
+        "running": "进程存活",
+        "exited_signal": f"已退出 · {term_name or ('信号' + str(sig))}",
+        "exited_code": "已退出",
+        "completed": "已完检",
+        "exited_unknown": "已退出 · 原因未知",
+    }
+    card.update({
+        "alive": alive,
+        "proc_alive": proc_alive,
+        "status": status,
+        "status_label": labels[status],
+        "exit_reason": reason,
+        "reason_kind": ("signal" if status == "exited_signal" else
+                        "code" if status == "exited_code" else
+                        "complete" if status == "completed" else
+                        "unknown" if status == "exited_unknown" else "running"),
+        "term_sig": sig,
+        "term_sig_name": term_name,
+        "exit_code": code,
+        "inspection": inspection,
+        "inspection_label": "已完检" if inspection == "complete" else "未完检",
+        "qualified": status == "completed" and bool(card["report_name"]),
+        "created_at_ms": order.get("created_at_ms"),
+        "spawned_at_ms": order.get("spawned_at_ms"),
+        "ended_at_ms": order.get("ended_at_ms"),
+        "console_alive": console_running,
+    })
+    return card
+
+
 def snapshot():
-    """汇总页面所需的完整状态。"""
+    """汇总页面所需的完整状态（槽位卡为四方证据对账后的当前代次视图）。"""
     pid = console_pid()
     console_state = _read_json(os.path.join(DATA_DIR, "console_state.json"))
+    console_running = pid is not None
+
+    orders = _read_order_records()
+    worker_states = _read_worker_state_files()
+    console_slots = {}
+    for rec in (console_state or {}).get("slots", []) or []:
+        if isinstance(rec, dict) and isinstance(rec.get("slot"), int):
+            console_slots[rec["slot"]] = rec
+
+    slots_by_slot = {}
+    for o in orders:
+        slots_by_slot.setdefault(o.get("slot"), []).append(o)
+    slot_keys = set(slots_by_slot) | set(worker_states) | set(console_slots)
     slots = []
-    for name in sorted(os.listdir(DATA_DIR)) if os.path.isdir(DATA_DIR) else []:
-        if not (name.startswith("slot") and name.endswith("_state.json")):
-            continue
-        st = _read_json(os.path.join(DATA_DIR, name))
-        if st:
-            st["proc_alive"] = _pid_alive(st.get("pid", -1))
-            slots.append(st)
+    for slot in sorted(k for k in slot_keys if isinstance(k, int)):
+        olist = sorted(slots_by_slot.get(slot, []),
+                       key=lambda r: r.get("order_seq") or 0)
+        current_order = olist[-1] if olist else None
+        slots.append(_reconcile_card(
+            slot, current_order, worker_states.get(slot),
+            console_slots.get(slot), console_running))
+
     reports = []
     rdir = os.path.join(DATA_DIR, "reports")
     if os.path.isdir(rdir):
@@ -205,12 +410,13 @@ def snapshot():
     return {
         "ts": time.time(),
         "console": {
-            "running": pid is not None,
+            "running": console_running,
             "pid": pid,
-            "mode": _mode,
+            "mode": console_mode(),
             "state": console_state,
         },
         "slots": slots,
+        "orders": orders,
         "reports": reports,
         "proc_view": {"slot_workers": orphan_workers},
     }

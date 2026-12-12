@@ -59,6 +59,7 @@ prctl(PR_SET_PDEATHSIG, SIGTERM);
 ├── tests/
 │   ├── pdeath_probe.c    # 内核线程级 pdeath 语义探针
 │   ├── e2e_scenarios.py  # 三场景端到端断言（43 项）
+│   ├── incident_records_e2e.py # 事故记录回归（SIGHUP@40/重拉/代次围栏/原因未知/完检，41 项）
 │   ├── web_api_e2e.py    # 网页 HTTP API 全链路测试
 │   └── console_cli.py    # 控台 socket 命令行小工具
 ├── Dockerfile
@@ -96,8 +97,15 @@ make run            # 启动排障网页，默认 :8080
 
 ```bash
 make test                       # 三场景 43 项端到端断言
+make test-incident              # 事故记录回归 41 项（SIGHUP/重拉/围栏/未知原因/完检）
 python3 -I tests/web_api_e2e.py # 网页 HTTP API 全链路
 gcc -O2 -pthread tests/pdeath_probe.c -o /tmp/probe && /tmp/probe  # 内核探针
+```
+
+也可以直接跑事故回归（自带临时端口与独立数据目录）：
+
+```bash
+python3 -I tests/incident_records_e2e.py
 ```
 
 ## 五、页面操作与验收路径
@@ -124,3 +132,30 @@ gcc -O2 -pthread tests/pdeath_probe.c -o /tmp/probe && /tmp/probe  # 内核探�
 - **状态原子落盘**：所有 JSON 状态先写临时文件再 `rename`，页面轮询不会读到半截文件。
 - **急停不出单**：worker 收到信号后只落 `ESTOP` 状态（含实收信号、停检温度），
   只有全部段位完成才写合格单。
+
+## 七、事故记录与槽位卡对账（SIGHUP / 重拉 / 代次围栏 / 原因未知）
+
+排障页的槽位卡不再只信 worker 自己的状态文件，而是把四方证据按“派单代次”对账：
+
+1. **工单账本 `data/orders/order-<seq>.json`**：控台每次成功拉起子进程就建一笔
+   单调递增的工单（`order_seq`/`order_id`），绑定本次 `worker_pid`、温升段、目标温度，
+   并原子落盘；收尸、对账、完检、未知判定都会更新它。`data/events.log` 则追加保存事件流。
+2. **四方对账**（`web/app.py::_reconcile_card` 与控台 `order_reconcile`）：
+   工单账本（控台 `waitpid` 亲见的信号/退出码）＋ worker 的 `slotN_state.json`
+   （最后实测温度、相位、ESTOP/合格单）＋ `console_state.json` 槽位记录 ＋ `/proc` 存活。
+   worker 被 **SIGHUP(1)** 等未安装处理器的信号直接带走时来不及写 ESTOP，状态文件会停在
+   `HOLD@40, alive:true`；控台收尸仍记下“被信号 1 终止”，卡片据此显示
+   **`因 SIGHUP 退出（信号 1）`、最后实测 40℃、未完检、无合格单**，并显示本次 PID。
+3. **重拉不丢**：控台重启时扫描 `orders/` 与 `events.log` 回填账本和事件流；
+   旧的 SIGHUP 记录（同单号、同 PID、40℃、信号 1）在新控台与网页上仍完整可见。
+4. **代次围栏**：槽位卡只渲染每槽 `order_seq` 最大的当前工单；收尸回报按 `pid→工单`
+   精确归属，旧工单的退出只更新它自己的账本与历史表，**不会覆盖同槽下一笔新进程**
+   （新 PID、在途、新温度）。页面 ⑤b 表格保留全部代次记录。
+5. **原因未知**：若控台先退出（SIGKILL/被杀），子进程随后才消失，且控台没能 `waitpid`、
+   worker 也没来得及落 ESTOP（如被 SIGKILL），任何一侧都没有退出原因，则卡片显示
+   **`已退出 · 原因未知`**（不编造信号）；重拉控台后对账线程会把该历史单落为
+   `exited_unknown`。若任一側留下了证据（例如 pdeath 的 SIGTERM 被 worker 捕获并落了
+   ESTOP/15），则仍如实显示对应信号与温度。
+
+对应自动化回归：`make test-incident`（`tests/incident_records_e2e.py`，41 项），
+覆盖 B/C/D/E 四条路径；原有 `make test` 43 项与 `tests/web_api_e2e.py` 保持全绿。

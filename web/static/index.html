@@ -158,8 +158,23 @@ th{color:var(--muted);font-weight:500;font-size:12px}
 
   <!-- 槽位子进程 -->
   <div class="card">
-    <h2>⑤ 槽位子进程 / 温度 / 实收信号</h2>
+    <h2>⑤ 槽位卡片：本次派单子进程号 / 最后实测温度 / 退出原因</h2>
     <div id="slotBox" class="grid g2"></div>
+  </div>
+
+  <!-- 派单工单账本（代次记录） -->
+  <div class="card">
+    <h2>⑤b 派单工单记录（持久化代次账本 · 旧进程退出回报不覆盖新单）</h2>
+    <table><thead><tr>
+      <th>派单号</th><th>槽位</th><th>子进程 PID</th><th>温升段</th>
+      <th>最后实测温度</th><th>相位</th><th>状态 / 退出原因</th><th>合格单</th><th>派单时间</th>
+    </tr></thead>
+      <tbody id="orderBody"><tr><td colspan="9" class="muted">暂无派单记录</td></tr></tbody>
+    </table>
+    <p class="small muted" style="margin-bottom:0;margin-top:10px">
+      每笔派单生成唯一工单号（<span class="mono">#序号 / o-序号</span>）并原子落盘；
+      卡片只渲染每槽最新代次。SIGHUP(信号 1) 等未被 worker 捕获的终止由控台收尸 waitpid 确认，
+      与 worker 状态文件的最后温度对账；控台先退、子进程后消失且两边无记录时显示“已退出，原因未知”。</p>
   </div>
 
   <!-- 合格单 -->
@@ -245,30 +260,77 @@ function renderAcceptors(list){
     <td class="mono small">${fmtTime(a.created_at_ms)}</td>
     <td class="mono small">${fmtTime(a.exited_at_ms)}</td></tr>`).join("");
 }
+function escHtml(s){
+  return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+}
+function statusPill(s){
+  const map={
+    running:["ok","进程存活"],
+    exited_signal:["bad", s.term_sig_name?("已退出 · "+s.term_sig_name):"已退出 · 信号"],
+    exited_code:["bad","已退出"],
+    completed:["ok","已完检"],
+    exited_unknown:["warn","已退出 · 原因未知"]
+  };
+  const [c,t]=map[s.status]||[s.alive?"ok":"bad", s.alive?"进程存活":"已退出"];
+  return `<span class="pill ${c}">${escHtml(t)}</span>`;
+}
+function inspectPill(s){
+  return s.inspection==="complete"
+    ? '<span class="pill ok">已完检</span>'
+    : '<span class="pill bad">未完检</span>';
+}
 function renderSlots(slots){
   const box=$("slotBox");
   if(!slots.length){ box.innerHTML='<div class="muted small">暂无槽位状态</div>'; return; }
   box.innerHTML=slots.map(s=>{
     const maxT=Math.max(100,(s.targets&&s.targets.length?s.targets[s.targets.length-1]:80));
-    const pct=Math.min(100,Math.round(s.temp/maxT*100));
-    const alivePill=s.alive?'<span class="pill ok">进程存活</span>':'<span class="pill bad">已退出</span>';
+    const pct=Math.min(100,Math.round((s.temp??25)/maxT*100));
+    const reasonColor = (s.status==="running"||s.status==="completed") ? "var(--ok)"
+      : s.status==="exited_unknown" ? "var(--warn)" : "var(--bad)";
+    const reportTxt = s.report_name ? ("已出: "+escHtml(s.report_name)) : "无合格单（未完检）";
     return `<div class="card" style="background:var(--panel2);margin:0">
-      <div class="row" style="justify-content:space-between">
-        <b>${s.slot} 号槽</b>${phasePill(s.phase)} ${alivePill}
+      <div class="row" style="justify-content:space-between;gap:8px">
+        <b>${s.slot} 号槽</b>${phasePill(s.phase)}${statusPill(s)}${inspectPill(s)}
       </div>
       <div class="kv" style="margin-top:10px">
-        <b>子进程 PID</b><span class="mono">${s.pid}</span>
-        <b>父进程 PPID</b><span class="mono">${s.ppid}</span>
-        <b>当前温度</b><span class="mono" style="font-size:16px">${s.temp}℃</span>
-        <b>温升段</b><span class="mono small">[${s.segments.join(",")}] → 目标 [${s.targets.join(",")}]</span>
-        <b>实收信号</b><span class="mono">${s.term_sig_name?("<b style='color:var(--bad)'>"+s.term_sig_name+" ("+s.term_sig+")</b>"):"—"}</span>
+        <b>本次派单号</b><span class="mono">#${s.order_seq??"—"}${s.order_id?("（"+escHtml(s.order_id)+"）"):""}</span>
+        <b>本次子进程号 PID</b><span class="mono" style="font-size:15px;color:var(--accent)">${s.pid??"—"}</span>
+        <b>父进程 PPID</b><span class="mono">${s.ppid??"—"}</span>
+        <b>最后实测温度</b><span class="mono" style="font-size:16px;color:var(--accent)">${s.temp??"—"}℃</span>
+        <b>温升段 → 目标</b><span class="mono small">[${(s.segments||[]).join(",")}] → [${(s.targets||[]).join(",")}]</span>
+        <b>退出原因</b><span style="color:${reasonColor};font-weight:600">${escHtml(s.exit_reason||"—")}</span>
+        <b>实收信号</b><span class="mono">${s.term_sig_name?("<b style='color:var(--bad)'>"+escHtml(s.term_sig_name)+" ("+s.term_sig+")</b>"):"—"}</span>
         <b>退出码</b><span class="mono">${s.exit_code==null?"—":s.exit_code}</span>
-        <b>合格单</b><span class="mono small">${s.report?("已出: "+s.report.split("/").pop()):"无（未完检/急停）"}</span>
+        <b>完检 / 合格单</b><span class="mono small">${escHtml(s.inspection_label||"—")} ｜ ${reportTxt}</span>
       </div>
       <div class="tempbar"><div class="tempfill" style="width:${pct}%"></div></div>
       <div class="small muted" style="margin-top:6px">
-        系统进程表：${s.proc_alive?'<span style="color:var(--ok)">仍在</span>':'<span style="color:var(--bad)">已不存在</span>'}</div>
+        系统进程表：${s.proc_alive?'<span style="color:var(--ok)">PID 仍在</span>':'<span style="color:var(--bad)">进程已不存在</span>'}
+        ｜ 控台：${s.console_alive?'<span style="color:var(--ok)">运行中</span>':'<span style="color:var(--bad)">已退出</span>'}
+      </div>
     </div>`;
+  }).join("");
+}
+function renderOrders(list){
+  const b=$("orderBody");
+  if(!list||!list.length){ b.innerHTML='<tr><td colspan="9" class="muted">暂无派单记录</td></tr>'; return; }
+  b.innerHTML=[...list].reverse().map(o=>{
+    const stMap={running:["warn","存活"],exited_signal:["bad",o.term_sig_name||("信号"+(o.term_sig||"?"))],
+      exited_code:["bad","已退出"],completed:["ok","已完检"],exited_unknown:["warn","原因未知"]};
+    const [c,t]=stMap[o.status]||["idle",o.status||"—"];
+    const report = o.report_name ? escHtml(o.report_name)
+      : (o.inspection==="complete" ? "已出单" : "无");
+    return `<tr>
+      <td class="mono">#${o.order_seq}</td>
+      <td>${o.slot}</td>
+      <td class="mono">${o.worker_pid??"—"}</td>
+      <td class="mono small">[${(o.segments||[]).join(",")}]</td>
+      <td class="mono">${o.last_temp??"—"}℃</td>
+      <td class="mono small">${escHtml(o.phase||"—")}</td>
+      <td><span class="pill ${c}">${escHtml(t)}</span> <span class="small">${escHtml(o.exit_reason||"")}</span></td>
+      <td class="mono small">${report}</td>
+      <td class="mono small">${fmtTime(o.created_at_ms)}</td>
+    </tr>`;
   }).join("");
 }
 function renderReports(reps){
@@ -316,6 +378,7 @@ async function refresh(){
     renderAcceptors([]);renderEvents([]);
   }
   renderSlots(s.slots);
+  renderOrders(s.orders);
   renderReports(s.reports);
   renderProc(s.proc_view);
   $("clock").textContent=new Date().toLocaleTimeString("zh-CN",{hour12:false});

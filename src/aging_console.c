@@ -43,9 +43,17 @@
 #define MAX_SLOTS    16
 #define MAX_EVENTS   100
 #define MAX_ACCEPT   64
+#define MAX_ORDERS   256
 #define LINE_MAX     65536
+#define REASON_LEN   160
+#define PHASE_LEN    16
 
 #define gettid() ((pid_t)syscall(SYS_gettid))
+
+/* 极简 JSON 整型取值（定义在命令处理一节），工单账本装载也要用 */
+static int json_get_int(const char *j, const char *key, int dflt);
+/* 毫秒时间戳超过 32 位 int，必须用 long/strtol 解析 */
+static long json_get_long(const char *j, const char *key, long dflt);
 
 struct slot {
     int  used;
@@ -54,9 +62,10 @@ struct slot {
     pid_t worker_pid;
     int  exit_code;
     int  term_sig;
+    long order_seq;          /* 当前卡片对应的派单代次（order seq），用于退出回报围栏 */
+    long started_at;
     char state_path[PATH_LEN];
     char gate_path[PATH_LEN];
-    long started_at;
 };
 
 struct acceptor {
@@ -69,6 +78,41 @@ struct acceptor {
 
 struct event { long ts; char text[256]; };
 
+/* 一笔派单（一个槽位的一次工单）的持久化记录；orders/order-<seq>.json 原子落盘 */
+enum order_status {
+    ORD_RUNNING = 0,         /* 子进程在途，尚未观测到终态 */
+    ORD_EXITED_SIGNAL,       /* waitpid / worker 状态文件确认被信号终止 */
+    ORD_EXITED_CODE,         /* waitpid 确认普通退出（带退出码） */
+    ORD_COMPLETED,           /* 全部段位跑完并出具合格单 */
+    ORD_UNKNOWN              /* 进程已消失，但控台与子进程两侧都没留下退出原因 */
+};
+
+struct order {
+    int  used;
+    long seq;                /* 全局单调派单序号，即 order_id（持久化，重拉不复用） */
+    int  slot;
+    int  mode_buggy;
+    int  nseg;
+    int  segments[8];
+    int  targets[8];
+    int  hold_first;
+    pid_t worker_pid;       /* 本次派单实际拉起的子进程号 */
+    long created_at_ms;
+    long spawned_at_ms;
+    long ended_at_ms;
+    int  status;
+    int  term_sig;
+    int  exit_code;
+    int  last_temp;          /* 最后实测温度（死亡时冻结在最后一拍） */
+    char phase[PHASE_LEN];
+    int  inspection;         /* 0=未完检 1=已完检 */
+    char report_path[PATH_LEN];
+    char report_name[128];
+    char reason[REASON_LEN]; /* 面向值班员的退出原因（中文） */
+    char file[PATH_LEN];
+    int  missing_streak;     /* 进程不在且无原因的连续观测次数（仅内存，去抖） */
+};
+
 struct spawn_req {
     int  slot;
     int  nseg;
@@ -76,6 +120,8 @@ struct spawn_req {
     int  hold_first;
     int  result_ok;
     char result_msg[256];
+    long order_seq;           /* spawn_worker 建单后回填，供 conn 回复 */
+    pid_t worker_pid;
     pthread_mutex_t lock;
     pthread_cond_t  spawned;   /* conn 线程等 spawn 结果（唯一等待者） */
     int  finished;             /* spawn 是否完成（lock 保护） */
@@ -110,11 +156,15 @@ static struct {
     char sock_path[PATH_LEN];
     char state_path[PATH_LEN];
     char report_dir[PATH_LEN];
+    char order_dir[PATH_LEN];
+    char event_log_path[PATH_LEN];
 
     pthread_mutex_t lock;
     struct slot slots[MAX_SLOTS];
     struct acceptor accepts[MAX_ACCEPT];
     struct event events[MAX_EVENTS];
+    struct order orders[MAX_ORDERS];
+    long next_order_seq;
     int n_events;
 
     pid_t main_tid;
@@ -133,11 +183,31 @@ static long now_ms(void) {
     return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* 定义在“状态落盘”一节，事件日志追加时也要用 */
+static void json_escape(char *dst, size_t dstsz, const char *src);
+
+/* 事件同时追加到 data-dir/events.log（每行一条 JSON），重拉控台后可回填事件流 */
+static void event_log_append_locked(const struct event *e) {
+    if (!G.event_log_path[0]) return;
+    char esc[600];
+    json_escape(esc, sizeof(esc), e->text);
+    char line[768];
+    int ln = snprintf(line, sizeof(line), "{\"at_ms\":%ld,\"text\":\"%s\"}\n",
+                      e->ts, esc);
+    if (ln <= 0) return;
+    if (ln >= (int)sizeof(line)) ln = (int)sizeof(line) - 1;
+    int fd = open(G.event_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    (void)write(fd, line, (size_t)ln);
+    close(fd);
+}
+
 static void evf_emit_locked(const char *fmt, va_list ap) {
     struct event *e = &G.events[G.n_events % MAX_EVENTS];
     e->ts = now_ms();
     vsnprintf(e->text, sizeof(e->text), fmt, ap);
     G.n_events++;
+    event_log_append_locked(e);
 }
 
 static void evf(const char *fmt, ...) {
@@ -216,6 +286,67 @@ static int worker_phase_is(const char *path, const char *want) {
     return strncmp(p, want, wl) == 0 && p[wl] == '"';
 }
 
+/* 读小文件全文（调用方保证 buf 容量），NUL 结尾 */
+static int read_file_all(const char *path, char *buf, size_t sz) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t rn = read(fd, buf, sz - 1);
+    close(fd);
+    if (rn < 0) return -1;
+    buf[rn] = 0;
+    return (int)rn;
+}
+
+/* 从一段 JSON 文本中取 "key":"value" 的字符串值（本程序写出的内容无转义歧义） */
+static int json_get_str(const char *j, const char *key, char *out, size_t outsz) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return -1;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return -1;
+    p++;
+    size_t k = 0;
+    while (*p && *p != '"' && k + 1 < outsz) {
+        if (*p == '\\' && p[1]) { p++; if (k + 1 < outsz) out[k++] = *p; }
+        else out[k++] = *p;
+        p++;
+    }
+    out[k] = 0;
+    return 0;
+}
+
+static int json_file_str(const char *path, const char *key, char *out, size_t outsz) {
+    char buf[8192];
+    if (read_file_all(path, buf, sizeof(buf)) < 0) return -1;
+    return json_get_str(buf, key, out, outsz);
+}
+
+static const char *signal_name_c(int sig) {
+    switch (sig) {
+        case SIGHUP:  return "SIGHUP";
+        case SIGINT:  return "SIGINT";
+        case SIGQUIT: return "SIGQUIT";
+        case SIGKILL: return "SIGKILL";
+        case SIGTERM: return "SIGTERM";
+        default:      return "SIGOTHER";
+    }
+}
+
+static const char *order_status_name(int st) {
+    switch (st) {
+        case ORD_RUNNING:        return "running";
+        case ORD_EXITED_SIGNAL:  return "exited_signal";
+        case ORD_EXITED_CODE:    return "exited_code";
+        case ORD_COMPLETED:      return "completed";
+        case ORD_UNKNOWN:        return "exited_unknown";
+        default:                 return "unknown";
+    }
+}
+
 /*
  * 控台重拉时扫描 data-dir，把历史槽位状态（含上次强杀遗留的 ESTOP）
  * 重新装载进内存，使旧记录/旧合格单在新控台上照常可查。
@@ -238,6 +369,8 @@ static void load_slot_history(void) {
         int ecode = worker_json_int(sp, "exit_code", -1);
         int idx = slot % MAX_SLOTS;
         struct slot *s = &G.slots[idx];
+        /* 已有工单账本重建出的当前代次卡片时，不以旧 worker 文件覆盖 */
+        if (s->used && s->slot == slot) continue;
         /* 仅当该进程已不在（重拉场景）才标记为历史；活着的不覆盖 */
         int still = (wpid > 0 && kill((pid_t)wpid, 0) == 0);
         s->used = 1; s->slot = slot;
@@ -252,6 +385,53 @@ static void load_slot_history(void) {
     }
     closedir(d);
     pthread_mutex_unlock(&G.lock);
+}
+
+/*
+ * 重拉控台时回填 events.log 中最近 MAX_EVENTS 条事件，
+ * 使“信号 1 终止”这类控台事件在重拉后仍可在事件流里看到。
+ * 仅在启动早期、工作线程创建前调用，无需加锁。
+ */
+static void load_events(void) {
+    if (!G.event_log_path[0]) return;
+    int fd = open(G.event_log_path, O_RDONLY);
+    if (fd < 0) return;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    size_t cap = 262144;                 /* 最多回读最后 256KB */
+    char *buf = malloc(cap + 1);
+    if (!buf) { close(fd); return; }
+    off_t start = sz > (off_t)cap ? sz - (off_t)cap : 0;
+    if (lseek(fd, start, SEEK_SET) < 0) { free(buf); close(fd); return; }
+    ssize_t rn = read(fd, buf, cap);
+    close(fd);
+    if (rn <= 0) { free(buf); return; }
+    buf[rn] = 0;
+    /* 按行切分，收集所有完整行，最后只取 MAX_EVENTS 条 */
+    char *lines[MAX_EVENTS];
+    int nlines = 0;
+    char *save = NULL;
+    char *tok = strtok_r(buf, "\n", &save);
+    while (tok) {
+        if (strstr(tok, "\"text\"")) {
+            if (nlines < MAX_EVENTS) lines[nlines++] = tok;
+            else { memmove(lines, lines + 1, (MAX_EVENTS - 1) * sizeof(char *));
+                   lines[MAX_EVENTS - 1] = tok; }
+        }
+        tok = strtok_r(NULL, "\n", &save);
+    }
+    G.n_events = 0;
+    for (int i = 0; i < nlines; i++) {
+        struct event *e = &G.events[G.n_events % MAX_EVENTS];
+        long at = 0;
+        char *p = strstr(lines[i], "\"at_ms\":");
+        if (p) { p += 8; while (*p == ' ' || *p == ':') p++; at = atol(p); }
+        char text[256] = {0};
+        json_get_str(lines[i], "text", text, sizeof(text));
+        e->ts = at;
+        snprintf(e->text, sizeof(e->text), "%s", text);
+        G.n_events++;
+    }
+    free(buf);
 }
 
 /* 统计稳定工作线程（排除每连接短命的 conn-handler，避免计数抖动） */
@@ -312,6 +492,327 @@ static void jput(char *body, size_t *np, const char *fmt, ...) {
     *np = n + ((size_t)w < room ? (size_t)w : room);
 }
 
+/* ---------------- 派单工单（order）：持久化账本 + 代次围栏 ---------------- */
+
+static struct order *order_find_seq_locked(long seq) {
+    for (int i = 0; i < MAX_ORDERS; i++)
+        if (G.orders[i].used && G.orders[i].seq == seq) return &G.orders[i];
+    return NULL;
+}
+
+/* 按子进程号找工单：waitpid 回报可能滞后于同槽下一笔派单，
+ * 必须定位到“这一笔”自己的工单，绝不能按槽位覆盖当前卡片。 */
+static struct order *order_find_by_pid_locked(pid_t pid) {
+    struct order *best = NULL;
+    for (int i = 0; i < MAX_ORDERS; i++) {
+        struct order *o = &G.orders[i];
+        if (!o->used || o->worker_pid != pid) continue;
+        if (o->status == ORD_RUNNING) return o;   /* 死亡瞬间在途的那一笔 */
+        if (!best || o->seq > best->seq) best = o;
+    }
+    return best;
+}
+
+/* 某槽位当前代次（序号最大）的工单 —— 槽位卡只渲染它 */
+static struct order *order_current_for_slot_locked(int slot) {
+    struct order *best = NULL;
+    for (int i = 0; i < MAX_ORDERS; i++) {
+        struct order *o = &G.orders[i];
+        if (!o->used || o->slot != slot) continue;
+        if (!best || o->seq > best->seq) best = o;
+    }
+    return best;
+}
+
+static void order_build_reason_locked(struct order *o) {
+    switch (o->status) {
+        case ORD_EXITED_SIGNAL:
+            snprintf(o->reason, sizeof(o->reason), "因 %s 退出（信号 %d）",
+                     signal_name_c(o->term_sig ? o->term_sig : 0), o->term_sig);
+            break;
+        case ORD_EXITED_CODE:
+            if (o->exit_code > 128)
+                snprintf(o->reason, sizeof(o->reason), "因 %s 退出（信号 %d）",
+                         signal_name_c(o->exit_code - 128), o->exit_code - 128);
+            else
+                snprintf(o->reason, sizeof(o->reason), "子进程退出（exit=%d）",
+                         o->exit_code);
+            break;
+        case ORD_COMPLETED:
+            snprintf(o->reason, sizeof(o->reason), "全部段位完成，已出具合格单");
+            break;
+        case ORD_UNKNOWN:
+            snprintf(o->reason, sizeof(o->reason), "已退出，原因未知");
+            break;
+        default:
+            snprintf(o->reason, sizeof(o->reason), "进程存活");
+            break;
+    }
+}
+
+/* 工单原子落盘（临时文件 + rename），重拉控台后记录完整保留 */
+static void order_persist_locked(struct order *o) {
+    char body[STATE_BODY_SZ];
+    size_t n = 0;
+    char reason_esc[REASON_LEN * 2 + 8], name_esc[160], path_esc[PATH_LEN * 2 + 8];
+    json_escape(reason_esc, sizeof(reason_esc), o->reason);
+    json_escape(path_esc, sizeof(path_esc), o->report_path);
+    json_escape(name_esc, sizeof(name_esc), o->report_name);
+
+    jput(body, &n,
+        "{\"order_seq\":%ld,\"order_id\":\"o-%ld\",\"slot\":%d,\"mode\":\"%s\","
+        "\"segments\":[",
+        o->seq, o->seq, o->slot, o->mode_buggy ? "buggy" : "steady");
+    for (int i = 0; i < o->nseg; i++)
+        jput(body, &n, "%s%d", i ? "," : "", o->segments[i]);
+    jput(body, &n, "],\"targets\":[");
+    for (int i = 0; i < o->nseg; i++)
+        jput(body, &n, "%s%d", i ? "," : "", o->targets[i]);
+    jput(body, &n,
+        "],\"hold_first\":%d,\"worker_pid\":%d,"
+        "\"created_at_ms\":%ld,\"spawned_at_ms\":%ld,\"ended_at_ms\":%ld,"
+        "\"status\":\"%s\",\"term_sig\":",
+        o->hold_first, (int)o->worker_pid, o->created_at_ms,
+        o->spawned_at_ms, o->ended_at_ms, order_status_name(o->status));
+    if (o->term_sig) jput(body, &n, "%d", o->term_sig);
+    else jput(body, &n, "null");
+    jput(body, &n, ",\"term_sig_name\":");
+    if (o->term_sig) jput(body, &n, "\"%s\"", signal_name_c(o->term_sig));
+    else jput(body, &n, "null");
+    jput(body, &n, ",\"exit_code\":");
+    if (o->exit_code < 0) jput(body, &n, "null");
+    else jput(body, &n, "%d", o->exit_code);
+    jput(body, &n,
+        ",\"last_temp\":%d,\"phase\":\"%s\",\"inspection\":\"%s\","
+        "\"report_path\":",
+        o->last_temp, o->phase[0] ? o->phase : "UNKNOWN",
+        o->inspection ? "complete" : "incomplete");
+    if (o->report_path[0]) jput(body, &n, "\"%s\"", path_esc);
+    else jput(body, &n, "null");
+    jput(body, &n, ",\"report_name\":");
+    if (o->report_name[0]) jput(body, &n, "\"%s\"", name_esc);
+    else jput(body, &n, "null");
+    jput(body, &n, ",\"exit_reason\":\"%s\"}\n", reason_esc);
+    atomic_write(o->file, body);
+}
+
+/* spawn 握手成功后建单：序号单调递增，与本次 fork 出的 pid 绑定 */
+static struct order *order_create_locked(struct spawn_req *r, pid_t pid) {
+    struct order *o = NULL;
+    for (int i = 0; i < MAX_ORDERS; i++)
+        if (!G.orders[i].used) { o = &G.orders[i]; break; }
+    if (!o) {   /* 账本满：回收序号最小的旧工单（演示规模不会触发） */
+        for (int i = 0; i < MAX_ORDERS; i++)
+            if (!o || G.orders[i].seq < o->seq) o = &G.orders[i];
+    }
+    memset(o, 0, sizeof(*o));
+    o->used = 1;
+    o->seq = ++G.next_order_seq;
+    o->slot = r->slot;
+    o->mode_buggy = !strcmp(G.mode, "buggy");
+    o->nseg = r->nseg;
+    int acc = 25;                       /* 初温固定 25℃，与 worker 一致 */
+    for (int i = 0; i < r->nseg && i < 8; i++) {
+        o->segments[i] = r->segments[i];
+        acc += r->segments[i];
+        o->targets[i] = acc;
+    }
+    o->hold_first = r->hold_first;
+    o->worker_pid = pid;
+    long now = now_ms();
+    o->created_at_ms = now;
+    o->spawned_at_ms = now;
+    o->status = ORD_RUNNING;
+    o->exit_code = -1;
+    o->last_temp = 25;
+    snprintf(o->phase, sizeof(o->phase), "HEAT1");
+    snprintf(o->file, sizeof(o->file), "%s/order-%06ld.json", G.order_dir, o->seq);
+    order_build_reason_locked(o);
+    order_persist_locked(o);
+    return o;
+}
+
+static int order_parse_array(const char *j, const char *key, int *out, int maxn) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return 0;
+    p = strchr(p, '[');
+    if (!p) return 0;
+    p++;
+    int n = 0;
+    while (*p && *p != ']' && n < maxn) {
+        while (*p && (*p < '0' || *p > '9') && *p != ']' && *p != '-') p++;
+        if (*p == ']' || !*p) break;
+        out[n++] = atoi(p);
+        while (*p && ((*p >= '0' && *p <= '9') || *p == '-')) p++;
+    }
+    return n;
+}
+
+/* 启动时扫描 orders/ 回填账本（含上次控台留下的在途/终态工单） */
+static void order_load_all(void) {
+    DIR *d = opendir(G.order_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        long seq;
+        if (sscanf(de->d_name, "order-%ld.json", &seq) != 1) continue;
+        char fp[PATH_LEN];
+        snprintf(fp, sizeof(fp), "%s/%s", G.order_dir, de->d_name);
+        char buf[8192];
+        if (read_file_all(fp, buf, sizeof(buf)) < 0) continue;
+        struct order *o = order_find_seq_locked(seq);
+        if (!o) {
+            for (int i = 0; i < MAX_ORDERS; i++)
+                if (!G.orders[i].used) { o = &G.orders[i]; break; }
+        }
+        if (!o) continue;
+        memset(o, 0, sizeof(*o));
+        o->used = 1;
+        o->seq = seq;
+        o->slot = json_get_int(buf, "slot", 1);
+        o->nseg = order_parse_array(buf, "segments", o->segments, 8);
+        order_parse_array(buf, "targets", o->targets, 8);
+        o->hold_first = json_get_int(buf, "hold_first", 1);
+        o->worker_pid = (pid_t)json_get_int(buf, "worker_pid", -1);
+        o->created_at_ms = json_get_long(buf, "created_at_ms", 0);
+        o->spawned_at_ms = json_get_long(buf, "spawned_at_ms", 0);
+        o->ended_at_ms = json_get_long(buf, "ended_at_ms", 0);
+        o->term_sig = json_get_int(buf, "term_sig", 0);
+        o->exit_code = json_get_int(buf, "exit_code", -1);
+        o->last_temp = json_get_int(buf, "last_temp", 25);
+        o->inspection = 0;
+        char st[32] = {0}, insp[16] = {0};
+        json_get_str(buf, "status", st, sizeof(st));
+        json_get_str(buf, "inspection", insp, sizeof(insp));
+        json_get_str(buf, "phase", o->phase, sizeof(o->phase));
+        json_get_str(buf, "report_path", o->report_path, sizeof(o->report_path));
+        json_get_str(buf, "report_name", o->report_name, sizeof(o->report_name));
+        json_get_str(buf, "exit_reason", o->reason, sizeof(o->reason));
+        if (!strcmp(st, "exited_signal")) o->status = ORD_EXITED_SIGNAL;
+        else if (!strcmp(st, "exited_code")) o->status = ORD_EXITED_CODE;
+        else if (!strcmp(st, "completed")) o->status = ORD_COMPLETED;
+        else if (!strcmp(st, "exited_unknown")) o->status = ORD_UNKNOWN;
+        else o->status = ORD_RUNNING;
+        if (!strcmp(insp, "complete")) o->inspection = 1;
+        snprintf(o->file, sizeof(o->file), "%s", fp);
+        /* G.next_order_seq 记录“已分配的最大序号”，建单时前置 ++ 得到下一号 */
+        if (seq > G.next_order_seq) G.next_order_seq = seq;
+        if (!o->reason[0]) order_build_reason_locked(o);
+    }
+    closedir(d);
+}
+
+/* 用账本里每槽最新一笔重建内存槽位卡（重拉场景的权威来源） */
+static void rebuild_slots_from_orders_locked(void) {
+    for (int i = 0; i < MAX_ORDERS; i++) {
+        struct order *o = &G.orders[i];
+        if (!o->used) continue;
+        int idx = o->slot % MAX_SLOTS;
+        struct slot *s = &G.slots[idx];
+        if (s->used && s->slot == o->slot && s->order_seq >= o->seq) continue;
+        s->used = 1;
+        s->slot = o->slot;
+        s->order_seq = o->seq;
+        s->worker_pid = o->worker_pid;
+        s->alive = (o->status == ORD_RUNNING);
+        s->term_sig = o->term_sig;
+        s->exit_code = (o->status == ORD_EXITED_SIGNAL) ? 128 + o->term_sig
+                                                        : o->exit_code;
+        s->started_at = o->created_at_ms;
+        snprintf(s->state_path, sizeof(s->state_path),
+                 "%s/slot%d_state.json", G.data_dir, o->slot);
+        snprintf(s->gate_path, sizeof(s->gate_path),
+                 "%s/gate_slot%d", G.data_dir, o->slot);
+    }
+}
+
+/* 从 worker 状态文件补“最后实测温度/相位/合格单”，但只接受与本单 pid 一致的文件，
+ * 防止同槽下一笔的新状态文件（或旧文件残留）串到本单。 */
+static void order_fill_measurement_locked(struct order *o) {
+    char sp[PATH_LEN];
+    snprintf(sp, sizeof(sp), "%s/slot%d_state.json", G.data_dir, o->slot);
+    int fpid = worker_json_int(sp, "pid", -1);
+    if (fpid != (int)o->worker_pid || o->worker_pid <= 0) return;
+    int temp = worker_json_int(sp, "temp", o->last_temp);
+    if (temp >= 0 && temp <= 1000) o->last_temp = temp;
+    char ph[PHASE_LEN] = {0};
+    if (json_file_str(sp, "phase", ph, sizeof(ph)) == 0 && ph[0])
+        snprintf(o->phase, sizeof(o->phase), "%s", ph);
+    char rep[PATH_LEN] = {0};
+    if (json_file_str(sp, "report", rep, sizeof(rep)) == 0 && rep[0]) {
+        snprintf(o->report_path, sizeof(o->report_path), "%s", rep);
+        const char *base = strrchr(rep, '/');
+        base = base ? base + 1 : rep;
+        snprintf(o->report_name, sizeof(o->report_name), "%s", base);
+    }
+}
+
+/* 对账单笔工单：合并 worker 自报状态与 /proc 存活，必要时落终态 */
+static void order_reconcile_locked(struct order *o) {
+    if (!o->used || o->worker_pid <= 0) return;
+    char sp[PATH_LEN];
+    snprintf(sp, sizeof(sp), "%s/slot%d_state.json", G.data_dir, o->slot);
+    int fpid = worker_json_int(sp, "pid", -1);
+    int same_file = (fpid == (int)o->worker_pid);
+    int proc_alive = (kill(o->worker_pid, 0) == 0);
+
+    if (same_file) order_fill_measurement_locked(o);
+
+    if (o->status == ORD_RUNNING && same_file) {
+        int walive = worker_json_int(sp, "alive", 1);
+        int wsig = worker_json_int(sp, "term_sig", 0);
+        int wecode = worker_json_int(sp, "exit_code", -1);
+        if (!walive && wsig > 0) {
+            /* worker 捕获信号后自己落了 ESTOP（SIGTERM/SIGINT/pdeath） */
+            o->status = ORD_EXITED_SIGNAL;
+            o->term_sig = wsig;
+            o->exit_code = (wecode >= 0) ? wecode : 128 + wsig;
+            o->ended_at_ms = now_ms();
+            order_build_reason_locked(o);
+            order_persist_locked(o);
+            return;
+        }
+        if (!strcmp(o->phase, "DONE") && o->report_path[0]) {
+            o->status = ORD_COMPLETED;
+            o->inspection = 1;
+            o->ended_at_ms = now_ms();
+            order_build_reason_locked(o);
+            order_persist_locked(o);
+            return;
+        }
+    } else if (o->status == ORD_EXITED_CODE &&
+               !strcmp(o->phase, "DONE") && o->report_path[0]) {
+        o->status = ORD_COMPLETED;
+        o->inspection = 1;
+        order_build_reason_locked(o);
+        order_persist_locked(o);
+        return;
+    }
+
+    if (o->status == ORD_RUNNING && !proc_alive) {
+        /* 进程已消失但 waitpid 与 worker 文件都没给原因（典型：控台先被强杀、
+         * 子进程随后被 SIGKILL/未捕获信号带走；或重拉后装载的历史在途单）。
+         * 收尸循环在同一拍先 drain waitpid，故走到这里的都不是本控台待收子进程，
+         * 连续 2 拍确认后即判“原因未知”。 */
+        o->missing_streak++;
+        if (o->missing_streak >= 2) {
+            o->status = ORD_UNKNOWN;
+            o->ended_at_ms = now_ms();
+            order_build_reason_locked(o);
+            order_persist_locked(o);
+        }
+    } else if (proc_alive) {
+        o->missing_streak = 0;
+    }
+}
+
+static void reconcile_all_orders_locked(void) {
+    for (int i = 0; i < MAX_ORDERS; i++)
+        if (G.orders[i].used) order_reconcile_locked(&G.orders[i]);
+}
+
 static void persist_state_locked(void) {
     char body[STATE_BODY_SZ];
     size_t n = 0;
@@ -353,6 +854,7 @@ static void persist_state_locked(void) {
     for (int i = 0; i < MAX_SLOTS; i++) {
         struct slot *s = &G.slots[i];
         if (!s->used) continue;
+        struct order *o = order_current_for_slot_locked(s->slot);
         jput(body, &n,
             "%s{\"slot\":%d,\"worker_pid\":%d,\"alive\":%s,\"exit_code\":",
             first ? (first = 0, "") : ",", s->slot, (int)s->worker_pid,
@@ -362,8 +864,33 @@ static void persist_state_locked(void) {
         jput(body, &n, ",\"term_sig\":");
         if (s->alive || !s->term_sig) jput(body, &n, "null");
         else jput(body, &n, "%d", s->term_sig);
-        jput(body, &n, ",\"state_path\":\"%s\",\"gate_path\":\"%s\"}",
+        jput(body, &n, ",\"state_path\":\"%s\",\"gate_path\":\"%s\"",
              s->state_path, s->gate_path);
+        /* 卡片对账字段：本次派单号 / 最后实测温度 / 相位 / 终态原因 / 完检与合格单 */
+        if (o) {
+            char reason_esc[REASON_LEN * 2 + 8], rname_esc[160], ph_esc[40];
+            json_escape(reason_esc, sizeof(reason_esc), o->reason);
+            json_escape(rname_esc, sizeof(rname_esc), o->report_name);
+            json_escape(ph_esc, sizeof(ph_esc), o->phase);
+            jput(body, &n,
+                ",\"order_seq\":%ld,\"order_id\":\"o-%ld\","
+                "\"last_temp\":%d,\"phase\":\"%s\","
+                "\"status\":\"%s\",\"inspection\":\"%s\","
+                "\"exit_reason\":\"%s\",\"report_name\":",
+                o->seq, o->seq, o->last_temp,
+                o->phase[0] ? ph_esc : "UNKNOWN", order_status_name(o->status),
+                o->inspection ? "complete" : "incomplete", reason_esc);
+            if (o->report_name[0]) jput(body, &n, "\"%s\"", rname_esc);
+            else jput(body, &n, "null");
+            jput(body, &n, ",\"ended_at_ms\":%ld,\"created_at_ms\":%ld}",
+                 o->ended_at_ms, o->created_at_ms);
+        } else {
+            jput(body, &n, ",\"order_seq\":%ld,\"order_id\":null,"
+                 "\"last_temp\":null,\"phase\":null,\"status\":%s,"
+                 "\"inspection\":\"incomplete\",\"exit_reason\":null,"
+                 "\"report_name\":null,\"ended_at_ms\":null,\"created_at_ms\":null}",
+                 s->order_seq, s->alive ? "\"running\"" : "\"exited_code\"");
+        }
     }
 
     jput(body, &n, "],\"events\":[");
@@ -458,6 +985,11 @@ static pid_t spawn_worker(struct spawn_req *r, char *err, size_t errsz) {
     snprintf(s->gate_path, sizeof(s->gate_path),
              "%s/gate_slot%d", G.data_dir, r->slot);
     s->started_at = now_ms();
+    /* 建本次派单工单并与 pid/代次绑定；槽位卡之后只认当前代次 */
+    struct order *o = order_create_locked(r, pid);
+    s->order_seq = o->seq;
+    r->order_seq = o->seq;
+    r->worker_pid = pid;
     pthread_mutex_unlock(&G.lock);
     return pid;
 }
@@ -595,35 +1127,92 @@ static void *acceptor_main(void *p) {
 
 /* ---------------- 收尸线程：轮询 waitpid，记录退出信息 ---------------- */
 
+/* 处理一个已回收子进程的退出回报（调用方持有 G.lock）。
+ * 关键：回报只写入 pid 对应的那一笔工单；只有当槽位当前代次仍指向本单时，
+ * 才刷新槽位卡，避免“同槽下一笔”被旧进程的退出回报覆盖。 */
+static void reap_one_locked(pid_t pid, int sig, int code) {
+    /* worker 捕获信号后会 _exit(128+sig)：waitpid 看到的是退出码而非信号终止，
+     * 这里把 128+N 归一为信号 N，保证工单账本与槽位记录的退出原因一致。 */
+    if (!sig && code > 128 && code < 128 + 64) sig = code - 128;
+    long now = now_ms();
+    struct order *o = order_find_by_pid_locked(pid);
+    struct slot *s = NULL;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        if (G.slots[i].used && G.slots[i].worker_pid == pid) { s = &G.slots[i]; break; }
+    }
+
+    if (o) {
+        if (sig) {
+            o->status = ORD_EXITED_SIGNAL;
+            o->term_sig = sig;
+            o->exit_code = 128 + sig;
+        } else {
+            o->term_sig = 0;
+            o->exit_code = code;
+            o->status = ORD_EXITED_CODE;
+        }
+        o->ended_at_ms = now;
+        o->missing_streak = 0;
+        order_fill_measurement_locked(o);   /* 补最后实测温度/相位（SIGHUP 不写 ESTOP） */
+        if (!sig && code == 0 && !strcmp(o->phase, "DONE") && o->report_path[0]) {
+            o->status = ORD_COMPLETED;      /* worker 跑完出单后正常退出 */
+            o->inspection = 1;
+        }
+        order_build_reason_locked(o);
+        order_persist_locked(o);
+    }
+
+    if (s) {
+        int is_current = (o == NULL) || (s->order_seq == o->seq);
+        s->alive = 0;
+        s->exit_code = code;
+        s->term_sig = sig ? sig : (code > 128 ? code - 128 : 0);
+        if (is_current && o) s->order_seq = o->seq;
+        if (s->term_sig)
+            evf_locked("%d 号槽子进程 pid=%d 退出，被信号 %d 终止"
+                       "（工单 o-%ld，最后实测 %d℃）",
+                s->slot, (int)pid, s->term_sig, o ? o->seq : 0,
+                o ? o->last_temp : -1);
+        else
+            evf_locked("%d 号槽子进程 pid=%d 正常退出，exit=%d"
+                       "（工单 o-%ld，最后实测 %d℃）",
+                s->slot, (int)pid, code, o ? o->seq : 0, o ? o->last_temp : -1);
+    } else if (o) {
+        /* 该 pid 已不属于槽位当前代次（同槽已派下一笔）：只记旧工单，不动卡片 */
+        evf_locked("%d 号槽旧工单 o-%ld 的子进程 pid=%d 退出（%s），"
+                   "退出回报已隔离，不覆盖当前派单状态",
+            o->slot, o->seq, (int)pid, order_status_name(o->status));
+    } else {
+        evf_locked("收尸：未登记子进程 pid=%d 退出 sig=%d code=%d",
+                   (int)pid, sig, code);
+    }
+}
+
 static void *reaper_main(void *arg) {
     (void)arg;
     prctl(PR_SET_NAME, "child-reaper");
+    long last_cs_persist = 0;
     for (;;) {
-        int status;
-        pid_t pid = waitpid(-1, &status, WNOHANG);
-        if (pid > 0) {
+        int reaped_any = 0;
+        pthread_mutex_lock(&G.lock);
+        /* 一次把当前所有已退出子进程收干净，避免每拍只收一个造成回报积压 */
+        for (;;) {
+            int status;
+            pid_t pid = waitpid(-1, &status, WNOHANG);
+            if (pid <= 0) break;
             int sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
             int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-            pthread_mutex_lock(&G.lock);
-            for (int i = 0; i < MAX_SLOTS; i++) {
-                struct slot *s = &G.slots[i];
-                if (s->used && s->worker_pid == pid) {
-                    s->alive = 0;
-                    s->exit_code = code;
-                    s->term_sig = sig ? sig : (code > 128 ? code - 128 : 0);
-                if (s->term_sig)
-                    evf_locked("%d 号槽子进程 pid=%d 退出，被信号 %d 终止",
-                        s->slot, (int)pid, s->term_sig);
-                else
-                    evf_locked("%d 号槽子进程 pid=%d 正常退出，exit=%d",
-                        s->slot, (int)pid, s->exit_code);
-                break;
-                }
-            }
-            persist_state_locked();
-            pthread_mutex_unlock(&G.lock);
-            continue;
+            reap_one_locked(pid, sig, code);
+            reaped_any = 1;
         }
+        /* 对账：worker 自报 ESTOP/DONE、重拉后的历史单、控台先死导致的未知消失 */
+        reconcile_all_orders_locked();
+        long tnow = now_ms();
+        if (reaped_any || tnow - last_cs_persist >= 500) {
+            persist_state_locked();
+            last_cs_persist = tnow;
+        }
+        pthread_mutex_unlock(&G.lock);
         struct timespec ts = { 0, 100 * 1000000L };
         nanosleep(&ts, NULL);
     }
@@ -642,6 +1231,18 @@ static int json_get_int(const char *j, const char *key, int dflt) {
     while (*p == ' ' || *p == '\t') p++;
     if (*p < '0' || *p > '9') return dflt;
     return atoi(p);
+}
+
+static long json_get_long(const char *j, const char *key, long dflt) {
+    char pat[80]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return dflt;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return dflt;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return dflt;
+    return strtol(p, NULL, 10);
 }
 
 /* 取 "segments":[15,10] 数组 */
@@ -712,8 +1313,11 @@ static void handle_line(const char *line, int fd) {
         pthread_mutex_unlock(&r->lock);
 
         send_reply(fd,
-            "{\"ok\":%s,\"mode\":\"%s\",\"slot\":%d,\"message\":\"%s\"}",
-            ok ? "true" : "false", G.mode, rslot, msg);
+            "{\"ok\":%s,\"mode\":\"%s\",\"slot\":%d,"
+            "\"order_seq\":%ld,\"order_id\":\"o-%ld\",\"worker_pid\":%d,"
+            "\"message\":\"%s\"}",
+            ok ? "true" : "false", G.mode, rslot,
+            (long)r->order_seq, (long)r->order_seq, (int)r->worker_pid, msg);
         persist_state();
         req_unref(r);   /* conn 引用释放；acceptor（及可能的监督线程）仍安全 */
         return;
@@ -788,9 +1392,20 @@ int main(int argc, char **argv) {
     snprintf(G.sock_path, sizeof(G.sock_path), "%s/console.sock", G.data_dir);
     snprintf(G.state_path, sizeof(G.state_path), "%s/console_state.json", G.data_dir);
     snprintf(G.report_dir, sizeof(G.report_dir), "%s/reports", G.data_dir);
+    snprintf(G.order_dir, sizeof(G.order_dir), "%s/orders", G.data_dir);
+    snprintf(G.event_log_path, sizeof(G.event_log_path), "%s/events.log", G.data_dir);
     mkdir(G.data_dir, 0755);
     mkdir(G.report_dir, 0755);
+    mkdir(G.order_dir, 0755);
     unlink(G.sock_path);
+
+    /* 工作线程启动前先回填持久化事件与工单账本，重拉后记录不丢、代次不乱 */
+    load_events();
+    order_load_all();
+    pthread_mutex_lock(&G.lock);
+    rebuild_slots_from_orders_locked();
+    pthread_mutex_unlock(&G.lock);
+    load_slot_history();   /* 旧版本数据目录（无 orders/）的 worker 文件兜底 */
 
     int sup_pipe[2];
     pipe(sup_pipe);
@@ -833,7 +1448,6 @@ int main(int argc, char **argv) {
 
     evf("控台启动 pid=%d mode=%s worker=%s",
         (int)getpid(), G.mode, G.worker_bin);
-    load_slot_history();
     persist_state();
 
     for (;;) {
