@@ -1,0 +1,8 @@
+.git
+bin
+data
+tests
+*.o
+__pycache__
+*.pyc
+/tmp

@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>老化架控台 · 父退急停排障台</title>
+<style>
+:root{
+  --bg:#0f141b; --panel:#171f2a; --panel2:#1e2836; --line:#2a3747;
+  --txt:#dbe5f0; --muted:#8aa0b8; --accent:#4da3ff; --ok:#37d399;
+  --warn:#ffb454; --bad:#ff6b6b; --purple:#b58cff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);
+  font:14px/1.6 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
+header{padding:18px 24px;border-bottom:1px solid var(--line);
+  display:flex;align-items:center;gap:16px;flex-wrap:wrap;background:var(--panel)}
+h1{font-size:18px;margin:0;font-weight:600}
+.tag{font-size:12px;color:var(--muted);border:1px solid var(--line);
+  padding:2px 8px;border-radius:10px}
+.wrap{padding:24px;max-width:1280px;margin:0 auto}
+.grid{display:grid;gap:16px}
+.g2{grid-template-columns:1fr 1fr}
+.g3{grid-template-columns:repeat(3,1fr)}
+@media(max-width:900px){.g2,.g3{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px}
+.card h2{font-size:14px;margin:0 0 14px;color:var(--accent);font-weight:600;
+  display:flex;align-items:center;gap:8px}
+.btn{appearance:none;border:1px solid var(--line);background:var(--panel2);
+  color:var(--txt);padding:9px 14px;border-radius:8px;cursor:pointer;font-size:13px;
+  transition:.15s}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#06121f;font-weight:600}
+.btn.danger{background:transparent;border-color:var(--bad);color:var(--bad)}
+.btn.danger:hover{background:var(--bad);color:#1a0707}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+input,select{background:var(--panel2);border:1px solid var(--line);color:var(--txt);
+  border-radius:8px;padding:8px 10px;font-size:13px}
+.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600}
+.pill.ok{background:rgba(55,211,153,.15);color:var(--ok)}
+.pill.bad{background:rgba(255,107,107,.15);color:var(--bad)}
+.pill.warn{background:rgba(255,180,84,.15);color:var(--warn)}
+.pill.idle{background:rgba(138,160,184,.15);color:var(--muted)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px}
+.kv b{color:var(--muted);font-weight:500}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:500;font-size:12px}
+.tempbar{height:8px;background:var(--panel2);border-radius:5px;overflow:hidden;margin-top:6px}
+.tempfill{height:100%;background:linear-gradient(90deg,#4da3ff,#ffb454,#ff6b6b);
+  transition:width .4s}
+.eventlog{max-height:240px;overflow:auto;font-family:ui-monospace,Menlo,Consolas,monospace;
+  font-size:12px;background:var(--panel2);border-radius:8px;padding:10px}
+.eventlog div{padding:2px 0;color:var(--muted)}
+.eventlog div b{color:var(--accent);font-weight:400;margin-right:8px}
+.rca{background:linear-gradient(135px,rgba(181,140,255,.08),transparent);
+  border:1px solid rgba(181,140,255,.3)}
+.rca code{background:var(--panel2);padding:1px 6px;border-radius:5px;color:var(--purple)}
+.muted{color:var(--muted)}
+.small{font-size:12px}
+.flash{position:fixed;right:20px;bottom:20px;background:var(--panel2);
+  border:1px solid var(--line);border-radius:10px;padding:12px 16px;max-width:340px;
+  opacity:0;transform:translateY(10px);transition:.25s;z-index:99}
+.flash.show{opacity:1;transform:translateY(0)}
+.flash.bad{border-color:var(--bad)} .flash.ok{border-color:var(--ok)}
+.timeline{font-size:12.5px;color:var(--muted);line-height:1.9}
+.timeline code{color:var(--warn)}
+</style>
+</head>
+<body>
+<header>
+  <h1>老化架控台 · 父退急停（PR_SET_PDEATHSIG）排障台</h1>
+  <span class="tag">本地 Linux ELF 实跑</span>
+  <span class="tag" id="modeTag">未启动</span>
+  <span style="flex:1"></span>
+  <span class="small muted" id="clock"></span>
+</header>
+
+<div class="wrap grid">
+
+  <!-- 根因说明 -->
+  <div class="card rca">
+    <h2>① 故障根因（内核语义）</h2>
+    <div class="timeline">
+      槽位子进程启动时调用 <code>prctl(PR_SET_PDEATHSIG, SIGTERM)</code> 挂“父退急停”。
+      该信号绑定的是 <b>调用 fork() 的那个线程</b>，而非整个父进程：
+      <ol style="margin:8px 0;padding-left:20px">
+        <li><b>故障模式 buggy</b>：短命“接单线程”亲自 fork 子进程后退出 → 接单线程一没，
+          即便控台主进程仍活着，子进程也立刻收到 <code>SIGTERM</code>，在首段 40℃ 停机、不出合格单。</li>
+        <li><b>稳态模式 steady</b>：由与控台同生命周期的常驻“监督线程”fork，接单线程只转交、派完即退；
+          监督线程不退出，在途子进程不被误杀。强杀控台主进程时监督线程同归于尽，子进程 1 秒内急停、不留孤儿。</li>
+      </ol>
+    </div>
+  </div>
+
+  <!-- 控台控制 -->
+  <div class="card">
+    <h2>② 控台进程控制</h2>
+    <div class="row" style="margin-bottom:12px">
+      <label class="small muted">模式</label>
+      <select id="modeSel">
+        <option value="buggy">buggy · 短命接单线程 fork（复现故障）</option>
+        <option value="steady">steady · 常驻监督线程 fork（稳态联动）</option>
+      </select>
+    </div>
+    <div class="row">
+      <button class="btn primary" id="btnStart">拉起 / 重拉控台</button>
+      <button class="btn danger" id="btnKill">网页强杀主进程 (SIGKILL)</button>
+      <button class="btn" id="btnStop">温和停止</button>
+      <button class="btn" id="btnReset">清空数据重开</button>
+    </div>
+    <div class="kv" style="margin-top:14px" id="consoleKv">
+      <b>主进程号</b><span class="mono" id="cPid">—</span>
+      <b>运行状态</b><span id="cAlive"><span class="pill idle">未运行</span></span>
+      <b>存活线程数</b><span class="mono" id="cThreads">—</span>
+      <b>主线程 TID</b><span class="mono" id="cMain">—</span>
+      <b>监督线程 TID</b><span class="mono" id="cSup">—</span>
+    </div>
+  </div>
+
+  <!-- 派单控制 -->
+  <div class="card">
+    <h2>③ 派单 / 放行</h2>
+    <div class="grid g2">
+      <div>
+        <div class="small muted" style="margin-bottom:6px">1 号槽（默认 15,10 → 40 / 50）</div>
+        <div class="row">
+          <input id="s1seg" value="15,10" size="8" class="mono">
+          <button class="btn primary" onclick="dispatch(1)">派单 1 号槽</button>
+          <button class="btn" onclick="release(1)">放行次段</button>
+        </div>
+      </div>
+      <div>
+        <div class="small muted" style="margin-bottom:6px">2 号槽（默认 20,15 → 45 / 60）</div>
+        <div class="row">
+          <input id="s2seg" value="20,15" size="8" class="mono">
+          <button class="btn primary" onclick="dispatch(2)">派单 2 号槽</button>
+          <button class="btn" onclick="release(2)">放行次段</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn" onclick="dispatchBoth()">稳态并发：同时派 1、2 号槽并停首段</button>
+      <label class="small muted"><input type="checkbox" id="holdChk" checked> 首段到温停检（hold）</label>
+    </div>
+    <p class="small muted" style="margin-bottom:0;margin-top:10px">
+      初温固定 25℃；段位温升逐段累加。派单后子进程在首段目标温度停检，点“放行次段”才继续。</p>
+  </div>
+
+  <!-- 接单线程 -->
+  <div class="card">
+    <h2>④ 接单线程（order-acceptor）生命周期</h2>
+    <table><thead><tr><th>线程 TID</th><th>槽位</th><th>状态</th><th>创建时刻</th><th>退出时刻</th></tr></thead>
+      <tbody id="acceptorBody"><tr><td colspan="5" class="muted">暂无记录</td></tr></tbody></table>
+  </div>
+
+  <!-- 槽位子进程 -->
+  <div class="card">
+    <h2>⑤ 槽位子进程 / 温度 / 实收信号</h2>
+    <div id="slotBox" class="grid g2"></div>
+  </div>
+
+  <!-- 合格单 -->
+  <div class="card">
+    <h2>⑥ 合格单（仅全部段位跑完才出具）</h2>
+    <table><thead><tr><th>报告文件</th><th>槽位</th><th>合格</th><th>初温→终温</th><th>worker PID</th><th>出具时间</th></tr></thead>
+      <tbody id="reportBody"><tr><td colspan="6" class="muted">暂无合格单</td></tr></tbody></table>
+  </div>
+
+  <!-- 进程表视角 -->
+  <div class="card">
+    <h2>⑦ 进程表视角（孤儿检查）</h2>
+    <div id="procView" class="mono small muted">—</div>
+  </div>
+
+  <!-- 事件流 -->
+  <div class="card">
+    <h2>⑧ 控台事件流</h2>
+    <div class="eventlog" id="eventLog"><div class="muted">等待事件…</div></div>
+  </div>
+
+</div>
+
+<div class="flash" id="flash"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function flash(msg, kind="ok"){
+  const f=$("flash"); f.textContent=msg; f.className="flash show "+kind;
+  clearTimeout(f._t); f._t=setTimeout(()=>f.className="flash",3500);
+}
+async function api(path, opts){
+  const r = await fetch(path, Object.assign(
+    {headers:{"Content-Type":"application/json"}}, opts));
+  return r.json();
+}
+function fmtTime(ms){ if(!ms) return "—"; return new Date(ms).toLocaleTimeString("zh-CN",{hour12:false})+"."+String(ms%1000).padStart(3,"0"); }
+function phasePill(p){
+  const map={HEAT1:["warn","升温①"],HOLD:["warn","停检HOLD"],HEAT2:["warn","升温②"],
+    DONE:["ok","完成DONE"],ESTOP:["bad","急停ESTOP"]};
+  const [c,t]=map[p]||["idle",p]; return `<span class="pill ${c}">${t}</span>`;
+}
+
+$("btnStart").onclick=async()=>{
+  const r=await api("/api/console/start",{method:"POST",
+    body:JSON.stringify({mode:$("modeSel").value})});
+  flash(r.ok?`控台已拉起 pid=${r.info.pid}（${r.info.mode}）`:(r.info||r.error), r.ok?"ok":"bad");
+};
+$("btnKill").onclick=async()=>{
+  const r=await api("/api/console/kill",{method:"POST",body:"{}"});
+  flash(r.ok?`已强杀主进程 pid=${r.info.killed_pid}，在途子进程应 1 秒内急停`:(r.info||r.error),
+    r.ok?"bad":"bad");
+};
+$("btnStop").onclick=async()=>{ await api("/api/console/stop",{method:"POST",body:"{}"}); flash("已温和停止控台并清理 worker"); };
+$("btnReset").onclick=async()=>{ await api("/api/reset-data",{method:"POST",body:"{}"}); flash("数据已清空"); };
+
+async function dispatch(slot){
+  const segs=$("s"+slot+"seg").value.split(",").map(x=>parseInt(x,10)).filter(x=>!isNaN(x));
+  const r=await api("/api/dispatch",{method:"POST",body:JSON.stringify(
+    {slot,segments:segs,hold_first:$("holdChk").checked?1:0})});
+  flash(r.ok?r.message:(r.error||"派单失败"), r.ok?"ok":"bad");
+}
+async function dispatchBoth(){
+  if($("modeSel").value!=="steady") flash("并发联动请选择 steady 稳态模式","bad");
+  const h=$("holdChk").checked?1:0;
+  const [r1,r2]=await Promise.all([
+    api("/api/dispatch",{method:"POST",body:JSON.stringify({slot:1,segments:[15,10],hold_first:h})}),
+    api("/api/dispatch",{method:"POST",body:JSON.stringify({slot:2,segments:[20,15],hold_first:h})})]);
+  flash(`1号槽:${r1.ok?"OK":r1.error} ｜ 2号槽:${r2.ok?"OK":r2.error}`,
+    (r1.ok&&r2.ok)?"ok":"bad");
+}
+async function release(slot){
+  const r=await api("/api/release",{method:"POST",body:JSON.stringify({slot})});
+  flash(r.ok?`${slot} 号槽已放行次段`:(r.error||"放行失败"), r.ok?"ok":"bad");
+}
+
+function renderAcceptors(list){
+  const b=$("acceptorBody");
+  if(!list||!list.length){ b.innerHTML='<tr><td colspan="5" class="muted">暂无记录</td></tr>'; return; }
+  b.innerHTML=list.map(a=>`<tr>
+    <td class="mono">${a.tid}</td><td>${a.slot}</td>
+    <td>${a.alive?'<span class="pill warn">存活</span>':'<span class="pill bad">已退出</span>'}</td>
+    <td class="mono small">${fmtTime(a.created_at_ms)}</td>
+    <td class="mono small">${fmtTime(a.exited_at_ms)}</td></tr>`).join("");
+}
+function renderSlots(slots){
+  const box=$("slotBox");
+  if(!slots.length){ box.innerHTML='<div class="muted small">暂无槽位状态</div>'; return; }
+  box.innerHTML=slots.map(s=>{
+    const maxT=Math.max(100,(s.targets&&s.targets.length?s.targets[s.targets.length-1]:80));
+    const pct=Math.min(100,Math.round(s.temp/maxT*100));
+    const alivePill=s.alive?'<span class="pill ok">进程存活</span>':'<span class="pill bad">已退出</span>';
+    return `<div class="card" style="background:var(--panel2);margin:0">
+      <div class="row" style="justify-content:space-between">
+        <b>${s.slot} 号槽</b>${phasePill(s.phase)} ${alivePill}
+      </div>
+      <div class="kv" style="margin-top:10px">
+        <b>子进程 PID</b><span class="mono">${s.pid}</span>
+        <b>父进程 PPID</b><span class="mono">${s.ppid}</span>
+        <b>当前温度</b><span class="mono" style="font-size:16px">${s.temp}℃</span>
+        <b>温升段</b><span class="mono small">[${s.segments.join(",")}] → 目标 [${s.targets.join(",")}]</span>
+        <b>实收信号</b><span class="mono">${s.term_sig_name?("<b style='color:var(--bad)'>"+s.term_sig_name+" ("+s.term_sig+")</b>"):"—"}</span>
+        <b>退出码</b><span class="mono">${s.exit_code==null?"—":s.exit_code}</span>
+        <b>合格单</b><span class="mono small">${s.report?("已出: "+s.report.split("/").pop()):"无（未完检/急停）"}</span>
+      </div>
+      <div class="tempbar"><div class="tempfill" style="width:${pct}%"></div></div>
+      <div class="small muted" style="margin-top:6px">
+        系统进程表：${s.proc_alive?'<span style="color:var(--ok)">仍在</span>':'<span style="color:var(--bad)">已不存在</span>'}</div>
+    </div>`;
+  }).join("");
+}
+function renderReports(reps){
+  const b=$("reportBody");
+  if(!reps.length){ b.innerHTML='<tr><td colspan="6" class="muted">暂无合格单</td></tr>'; return; }
+  b.innerHTML=reps.map(r=>{const d=r.data;return `<tr>
+    <td class="mono small">${r.file}</td><td>${d.slot}</td>
+    <td>${d.qualified?'<span class="pill ok">合格</span>':'<span class="pill bad">不合格</span>'}</td>
+    <td class="mono">${d.init_temp} → ${d.final_temp}℃</td>
+    <td class="mono">${d.worker_pid}</td>
+    <td class="mono small">${fmtTime(d.issued_at_ms)}</td></tr>`;}).join("");
+}
+function renderProc(pv){
+  const ws=pv.slot_workers||[];
+  if(!ws.length){ $("procView").innerHTML="当前无 slot-worker 进程（无孤儿）"; return; }
+  $("procView").innerHTML=ws.map(w=>
+    `worker pid=${w.pid} ppid=${w.ppid} ${w.orphan?'<span style="color:var(--bad)">⚠ 被 init 收养（孤儿）</span>':'<span style="color:var(--ok)">父进程在</span>'}`
+  ).join("<br>");
+}
+function renderEvents(ev){
+  const el=$("eventLog");
+  if(!ev||!ev.length){ el.innerHTML='<div class="muted">等待事件…</div>'; return; }
+  el.innerHTML=ev.map(e=>`<div><b>${fmtTime(e.at_ms)}</b>${e.text}</div>`).join("");
+  el.scrollTop=el.scrollHeight;
+}
+
+async function refresh(){
+  let s;
+  try{ s=await api("/api/snapshot"); }catch(e){ return; }
+  const c=s.console, cs=c.state;
+  $("modeTag").textContent = c.running?("模式 "+c.mode):"未启动";
+  $("cPid").textContent = c.pid??"—";
+  $("cAlive").innerHTML = c.running
+    ?'<span class="pill ok">主进程存活</span>'
+    :'<span class="pill bad">已停止/被强杀</span>';
+  if(cs){
+    $("cThreads").textContent=`${cs.thread_alive_count} 个稳定线程`+
+      (cs.thread_total_count!=null?`（含连接线程共 ${cs.thread_total_count}）`:"");
+    $("cMain").textContent=cs.main_tid;
+    $("cSup").textContent=cs.supervisor_tid??"无（buggy 模式）";
+    renderAcceptors(cs.acceptors);
+    renderEvents(cs.events);
+  }else{
+    $("cThreads").textContent="—";$("cMain").textContent="—";$("cSup").textContent="—";
+    renderAcceptors([]);renderEvents([]);
+  }
+  renderSlots(s.slots);
+  renderReports(s.reports);
+  renderProc(s.proc_view);
+  $("clock").textContent=new Date().toLocaleTimeString("zh-CN",{hour12:false});
+}
+setInterval(refresh, 700);
+refresh();
+</script>
+</body>
+</html>

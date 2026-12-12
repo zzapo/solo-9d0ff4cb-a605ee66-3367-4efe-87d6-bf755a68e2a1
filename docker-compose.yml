@@ -1,0 +1,23 @@
+services:
+  troubleshoot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aging-rack-troubleshoot:latest
+    container_name: aging-rack-console
+    # PR_SET_PDEATHSIG、prctl、/proc、fork/exec 均为内核原生能力，无需特权；
+    # 共享宿主机内核即可完整复现“父退急停”的线程级语义。
+    pid: host
+    ports:
+      - "8080:8080"
+    volumes:
+      - aging_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health').status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  aging_data:
